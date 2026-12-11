@@ -789,10 +789,101 @@ namespace TypeBridge
         }
     }
 
+    // 公网入口。frpc 把公网 TCP 转到本机 127.0.0.1，若直接转发 8765，
+    // 配对页会把这些请求当成电脑本机，配对码和控制按钮会暴露到公网。
+    // 所以手机只走单独端口，该端口不提供配对页、状态查询和控制接口。
+    internal static class PublicGate
+    {
+        internal const int BindPort = 8766;
+        private static string baseUrl = "";
+        private static string host = "";
+        private static int port;
+
+        internal static bool Enabled { get { return baseUrl.Length > 0; } }
+        internal static string BaseUrl { get { return baseUrl; } }
+        internal static string Host { get { return host; } }
+        internal static int Port { get { return port; } }
+
+        internal static string PhoneUrl()
+        {
+            return baseUrl + "/m?code=" + Pairing.Code;
+        }
+
+        // 只接受 http://主机[:端口][/路径]。https 页面里再连 ws:// 会被浏览器拦截。
+        internal static bool TrySet(string raw, out string error)
+        {
+            error = null;
+            baseUrl = "";
+            host = "";
+            port = 0;
+            if (raw == null) raw = "";
+            raw = raw.Trim();
+            if (raw.Length == 0 || raw == "-") return true;
+            while (raw.EndsWith("/")) raw = raw.Substring(0, raw.Length - 1);
+            if (!raw.StartsWith("http://"))
+            {
+                error = "公网地址必须以 http:// 开头。页面使用 ws://，放到 https 页面上会被浏览器拦截。";
+                return false;
+            }
+            Uri u;
+            if (!Uri.TryCreate(raw, UriKind.Absolute, out u) || string.IsNullOrEmpty(u.Host))
+            {
+                error = "公网地址无法解析";
+                return false;
+            }
+            if (u.Host.IndexOf('"') >= 0 || u.Host.IndexOf('\\') >= 0)
+            {
+                error = "公网地址主机名不合法";
+                return false;
+            }
+            baseUrl = raw;
+            host = u.Host;
+            port = u.Port;
+            return true;
+        }
+    }
+
+    // 公网侧配对失败计数。frpc 进来的连接来源都是 127.0.0.1，按 IP 限流没有意义，
+    // 所以按整机计数：连续 8 次错误后停 60 秒。局域网直连不走这里。
+    internal static class PairGuard
+    {
+        private static readonly object Gate = new object();
+        private static int fails;
+        private static DateTime lockUntil = DateTime.MinValue;
+
+        internal static bool Allow()
+        {
+            lock (Gate) { return DateTime.UtcNow >= lockUntil; }
+        }
+
+        internal static void Fail()
+        {
+            lock (Gate)
+            {
+                fails++;
+                if (fails >= 8)
+                {
+                    fails = 0;
+                    lockUntil = DateTime.UtcNow.AddSeconds(60);
+                    Log.Info("公网配对失败过多，60 秒内不再接受新的配对");
+                }
+            }
+        }
+
+        internal static void Ok()
+        {
+            lock (Gate)
+            {
+                fails = 0;
+                lockUntil = DateTime.MinValue;
+            }
+        }
+    }
+
     // ---------------- 版本与更新地址 ----------------
     internal static class AppInfo
     {
-        internal const string Version = "v0.9";
+        internal const string Version = "v0.10";
         internal const string UpdateUrl = "https://gitee.com/lanyacp/TypeBridge";
         internal const string UpdateUrlText = "gitee.com/lanyacp/TypeBridge";
     }
@@ -852,6 +943,31 @@ namespace TypeBridge
                 }
             }
             catch (Exception ex) { Log.Info("保存网络选择失败: " + ex.Message); }
+        }
+
+        internal static string PublicUrl()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(Key, false))
+                {
+                    if (k == null) return "";
+                    return (k.GetValue("PublicUrl") as string) ?? "";
+                }
+            }
+            catch (Exception) { return ""; }
+        }
+
+        internal static void SetPublicUrl(string url)
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(Key))
+                {
+                    if (k != null) k.SetValue("PublicUrl", url ?? "", RegistryValueKind.String);
+                }
+            }
+            catch (Exception ex) { Log.Info("保存公网地址失败: " + ex.Message); }
         }
 
         // 接收文件夹位置（空 = 默认 下载\TypeBridge接收）
@@ -1250,7 +1366,7 @@ namespace TypeBridge
                 while (true)
                 {
                     TcpClient client = listener.AcceptTcpClient();
-                    ThreadPool.QueueUserWorkItem(delegate(object o) { Handle((TcpClient)o); }, client);
+                    ThreadPool.QueueUserWorkItem(HandleLocal, client);
                 }
             }
             catch (Exception ex)
@@ -1281,7 +1397,38 @@ namespace TypeBridge
             catch (Exception) { return false; }
         }
 
-        private static void Handle(TcpClient client)
+        // 公网手机入口：只绑 127.0.0.1，由本机 frpc 把公网流量转进来。
+        // 不提供 /pair、/status、/ctrl，避免配对码被看到或被穷举。
+        internal static void RunPublic(int port)
+        {
+            try
+            {
+                TcpListener listener = new TcpListener(IPAddress.Loopback, port);
+                listener.Start();
+                Log.Info("公网手机入口已监听 127.0.0.1:" + port + " → " + PublicGate.BaseUrl);
+                while (true)
+                {
+                    TcpClient client = listener.AcceptTcpClient();
+                    ThreadPool.QueueUserWorkItem(HandlePublic, client);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Info("公网入口异常退出: " + ex.Message);
+            }
+        }
+
+        private static void HandleLocal(object state)
+        {
+            Handle((TcpClient)state, false);
+        }
+
+        private static void HandlePublic(object state)
+        {
+            Handle((TcpClient)state, true);
+        }
+
+        private static void Handle(TcpClient client, bool publicSide)
         {
             try
             {
@@ -1299,7 +1446,7 @@ namespace TypeBridge
                 if (path == "/ws")
                 {
                     if (method != "GET") { client.Close(); return; }
-                    WsSession ws = new WsSession(client, stream, request);
+                    WsSession ws = new WsSession(client, stream, request, publicSide);
                     ws.Start();
                     return; // 会话自管理，不关闭 client
                 }
@@ -1314,6 +1461,22 @@ namespace TypeBridge
                 string qs = "";
                 int qi = path.IndexOf('?');
                 if (qi >= 0) { qs = path.Substring(qi + 1); path = path.Substring(0, qi); }
+
+                // 公网端口只给手机页。配对页留在本机 8765，状态接口能用来试配对码，也不对外开放。
+                if (publicSide)
+                {
+                    if (path == "/m")
+                    {
+                        NotePeerVisit(client);
+                        WriteResponse(stream, 200, "text/html; charset=utf-8", Res.Get("mobile.html"));
+                    }
+                    else
+                    {
+                        WriteResponse(stream, 404, "text/plain; charset=utf-8", "not found");
+                    }
+                    client.Close();
+                    return;
+                }
 
                 // 扫码页/二维码资源只允许电脑本机访问：局域网里其他设备不应能看到配对信息
                 bool local = false;
@@ -1345,13 +1508,35 @@ namespace TypeBridge
                         {
                             // 二维码指向"当前扫码地址"：托盘「选择网络」切换后刷新页面即跟随
                             string ip = NetDetect.CurrentIp() ?? "127.0.0.1";
-                            string url = "http://" + ip + ":" + BoundPort + "/m?code=" + Pairing.Code;
+                            string url;
+                            string showIp;
+                            string showPort;
+                            string step1;
+                            string help;
+                            if (PublicGate.Enabled)
+                            {
+                                url = PublicGate.PhoneUrl();
+                                showIp = PublicGate.Host;
+                                showPort = PublicGate.Port.ToString();
+                                step1 = "<li>手机用<b>流量或任意网络</b>即可，不必和电脑连同一个 WiFi</li>";
+                                help = "<div class=\"row\"><b>扫码后打不开？</b>确认这台电脑上的 frpc 仍在运行。配对码只在电脑本机的扫码页上显示，公网打不开这个页面。</div>";
+                            }
+                            else
+                            {
+                                url = "http://" + ip + ":" + BoundPort + "/m?code=" + Pairing.Code;
+                                showIp = ip;
+                                showPort = BoundPort.ToString();
+                                step1 = "<li>让手机和电脑连<b>同一个 WiFi</b></li>";
+                                help = "<div class=\"row\"><b>扫码后打不开？</b>确认手机连的是和电脑<b>同一个 WiFi</b>（不能用流量）。仍不行：电脑上右键托盘图标选「手机连不上？一键修复」。</div>";
+                            }
                             string html = Res.Get("pair.html")
                                 .Replace("{{URL}}", url)
                                 .Replace("{{CODE}}", Pairing.Code)
-                                .Replace("{{IP}}", ip)
-                                .Replace("{{PORT}}", BoundPort.ToString())
+                                .Replace("{{IP}}", showIp)
+                                .Replace("{{PORT}}", showPort)
                                 .Replace("{{VER}}", AppInfo.Version)
+                                .Replace("<!--STEP1-->", step1)
+                                .Replace("<!--HELP-->", help)
                                 .Replace("<!--IPS-->", NetDetect.IpsHtml(BoundPort));
                             WriteResponse(stream, 200, "text/html; charset=utf-8", html);
                         }
@@ -1375,10 +1560,13 @@ namespace TypeBridge
                                 break;
                             }
                         }
+                        // 公网模式下扫码页比对的是公网主机，避免局域网 IP 变化把二维码刷回内网地址
+                        string statusIp = PublicGate.Enabled ? PublicGate.Host : (NetDetect.CurrentIp() ?? "");
+                        int statusPort = PublicGate.Enabled ? PublicGate.Port : BoundPort;
                         string json = "{\"connected\":" + (State.ClientCount > 0 ? "true" : "false")
                             + ",\"match\":" + (match ? "true" : "false")
-                            + ",\"ip\":\"" + (NetDetect.CurrentIp() ?? "") + "\""
-                            + ",\"port\":" + BoundPort + "}";
+                            + ",\"ip\":\"" + statusIp + "\""
+                            + ",\"port\":" + statusPort + "}";
                         WriteResponse(stream, 200, "application/json; charset=utf-8", json);
                         break;
                     }
@@ -1557,6 +1745,7 @@ namespace TypeBridge
         private TcpClient client;
         private NetworkStream stream;
         private bool authed;
+        private bool publicSide;
         private volatile bool closed;
         private readonly object SendGate = new object();   // 多线程写帧互斥（接收线程/UI线程）
         private JavaScriptSerializer json = new JavaScriptSerializer();
@@ -1567,10 +1756,11 @@ namespace TypeBridge
         private long recvSize, recvGot, lastAckGot;
         private bool recvPaste;
 
-        internal WsSession(TcpClient client, NetworkStream stream, string request)
+        internal WsSession(TcpClient client, NetworkStream stream, string request, bool publicSide)
         {
             this.client = client;
             this.stream = stream;
+            this.publicSide = publicSide;
             string key = FindHeader(request, "Sec-WebSocket-Key");
             if (key == null) throw new IOException("not a websocket request");
             string accept = ComputeAccept(key);
@@ -1727,12 +1917,20 @@ namespace TypeBridge
                 object codeObj;
                 string code = "";
                 if (dict.TryGetValue("code", out codeObj)) code = (codeObj as string) ?? "";
+                if (publicSide && !PairGuard.Allow())
+                {
+                    SendError("配对尝试过多，请一分钟后再试");
+                    Log.Info("公网配对已被临时锁定");
+                    return false;
+                }
                 if (code != Pairing.Code)
                 {
+                    if (publicSide) PairGuard.Fail();
                     SendError("配对码错误");
                     Log.Info("配对失败: 收到[" + code + "] 期望[" + Pairing.Code + "]");
                     return false;   // 配对错误直接断开（方案 4.1）
                 }
+                if (publicSide) PairGuard.Ok();
                 authed = true;
                 // 先踢旧会话并等其计数减完，再登记自己，避免交接瞬间计数短暂归零
                 TinyHttp.ReplaceActive(this);
@@ -2409,7 +2607,10 @@ namespace TypeBridge
             if (!NetDetect.Use(ip)) return;
             Config.SetPreferredIp(ip);
             Log.Info("扫码地址已切换为: " + ip + ":" + port);
-            tray.ShowBalloonTip(1500, "TypeBridge", "扫码地址已改为 http://" + ip + ":" + port + "，手机重新扫码即可", ToolTipIcon.Info);
+            string tip = PublicGate.Enabled
+                ? "局域网地址已改为 http://" + ip + ":" + port + "，公网扫码地址不变"
+                : "扫码地址已改为 http://" + ip + ":" + port + "，手机重新扫码即可";
+            tray.ShowBalloonTip(1500, "TypeBridge", tip, ToolTipIcon.Info);
             // 扫码窗口开着的话立即重画二维码，免得还指着旧地址
             if (pairForm != null && pairForm.Visible) pairForm.ShowPair("http://localhost:" + port + "/pair?embed=1");
         }
@@ -2448,6 +2649,25 @@ namespace TypeBridge
                 return 0;
             }
 
+            string publicRaw = null;
+            bool hasPublicArg = false;
+            for (int ai = 0; ai < args.Length; ai++)
+            {
+                if (args[ai] == "--public-url" && ai + 1 < args.Length)
+                {
+                    publicRaw = args[ai + 1];
+                    hasPublicArg = true;
+                    ai++;
+                }
+            }
+            string publicErr;
+            if (!PublicGate.TrySet(hasPublicArg ? publicRaw : Config.PublicUrl(), out publicErr))
+            {
+                MessageBox.Show(publicErr, "TypeBridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return 1;
+            }
+            if (hasPublicArg) Config.SetPublicUrl(PublicGate.BaseUrl);
+
             NetDetect.Init(Config.PreferredIp());
             string ip = NetDetect.CurrentIp();
             if (ip == null)
@@ -2469,6 +2689,7 @@ namespace TypeBridge
             Log.Info("扫码地址(当前网卡): http://" + ip + ":" + Port + "  手机连不上时可在托盘「选择网络」切换");
             Log.Info("配对码: " + code);
             Log.Info("手机访问地址: http://" + ip + ":" + Port + "/m?code=" + code);
+            if (PublicGate.Enabled) Log.Info("公网手机地址: " + PublicGate.PhoneUrl());
 
             bool bindOk = false;
             string bindErr = null;
@@ -2478,6 +2699,13 @@ namespace TypeBridge
             Thread server = new Thread(new ThreadStart(delegate { TinyHttp.Run(Port); }));
             server.IsBackground = true;
             server.Start();
+            if (PublicGate.Enabled)
+            {
+                int pubPort = PublicGate.BindPort;
+                Thread pub = new Thread(new ThreadStart(delegate { TinyHttp.RunPublic(pubPort); }));
+                pub.IsBackground = true;
+                pub.Start();
+            }
             for (int i = 0; i < 25 && !bindOk && bindErr == null; i++) Thread.Sleep(100);
             if (bindErr != null)
             {
@@ -2495,8 +2723,11 @@ namespace TypeBridge
                 while (true)
                 {
                     int n = State.ClientCount;
-                    string t = (n > 0 ? "TypeBridge " + AppInfo.Version + " 手机已连接 " : "TypeBridge " + AppInfo.Version + " 等待扫码 ")
-                        + "码" + Pairing.Code + " " + NetDetect.CurrentIp() + ":" + Port;
+                    string addr = PublicGate.Enabled
+                        ? PublicGate.Host + ":" + PublicGate.Port
+                        : NetDetect.CurrentIp() + ":" + Port;
+                    string t = (n > 0 ? "已连接 " : "等待 ")
+                        + Pairing.Code + " " + addr;
                     if (t != lastT)
                     {
                         lastT = t;

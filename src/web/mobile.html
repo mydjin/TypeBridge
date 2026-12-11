@@ -125,10 +125,17 @@ function flash(t){
   flashTimer=setTimeout(function(){hint.textContent=hintDefault;},2600);
 }
 
+// 页面在 /m 或 /前缀/m 时，WebSocket 走同一前缀的 /ws，方便挂在网站子路径上
+function wsPath(){
+  var path=location.pathname||'/';
+  var cut=path.lastIndexOf('/m');
+  if(cut>=0 && (cut+2===path.length || path.charAt(cut+2)==='/')) return path.substring(0,cut)+'/ws';
+  return '/ws';
+}
 function connect(){
   authed=false;authFail=false;
   setSt(false,'连接中…');
-  try{ ws=new WebSocket('ws://'+location.host+'/ws'); }
+  try{ ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+wsPath()); }
   catch(e){ setSt(false,'连接失败'); return; }
   ws.onopen=function(){
     ws.send(JSON.stringify({type:'hello',code:code}));
